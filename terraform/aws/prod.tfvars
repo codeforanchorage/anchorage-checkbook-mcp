@@ -24,8 +24,10 @@ api_quota_limit = 3000
 # (api_gateway.tf), so they are the effective throttle on the public /mcp
 # route. Claude.ai connector requests share Anthropic's egress IPs, so many
 # users count against one limit.
-api_rate_limit  = 15
-api_burst_limit = 30
+# Raised 15/30 -> 30/60 on 2026-12-15: a Claude session fanned out ~98
+# search_by_vendor calls at once on 2026-12-11 and got 11x 429.
+api_rate_limit  = 30
+api_burst_limit = 60
 
 # Two CNAMEs are required at the DNS host: the ACM validation record
 # (from `terraform output acm_validation_cname_*`) and the traffic record
@@ -33,8 +35,9 @@ api_burst_limit = 30
 custom_domain = "checkbook.codeforanchorage.org"
 
 # Cap concurrent Lambda executions. Cost and blast-radius protection if the
-# WAF is bypassed.
-lambda_reserved_concurrency = 30
+# WAF is bypassed. Raised 30 -> 60 on 2026-12-15 after the same fan-out
+# hit 25 Lambda throttles (500s).
+lambda_reserved_concurrency = 60
 
 # WAF per-IP rate limit (rolling 5-minute window). INFORMATIONAL while
 # use_shared_waf = true: the live limit is the shared ACL's. Claude.ai
