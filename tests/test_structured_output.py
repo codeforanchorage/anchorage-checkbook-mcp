@@ -263,14 +263,35 @@ class TestVendorStructured:
 
     @pytest.mark.asyncio
     async def test_capped_spelling_list_says_so(self, plugin):
+        # The service is asked for limit + 1 and returns all six.
         rows = [
-            {"Vendor_Name": f"V{i}", "net_total": 1.0, "row_count": 1} for i in range(5)
+            {"Vendor_Name": f"V{i}", "net_total": 1.0, "row_count": 1} for i in range(6)
         ]
-        _text, structured = await self._search(
+        text, structured = await self._search(
             plugin, {"name_contains": "v", "limit": 5}, rows
         )
         validate(structured, schema_for(plugin, "search_by_vendor"))
         assert structured["summary"]["truncated"] is True
+        assert structured["summary"]["spellings"] == 5
+        assert len(structured["rows"]) == 5
+        assert structured["summary"]["combined_row_count"] == 5
+        assert "truncated at limit=5" in text
+
+    @pytest.mark.asyncio
+    async def test_exactly_limit_spellings_is_not_truncated(self, plugin):
+        """A list that happens to be as long as the limit is complete: it
+        used to be reported as truncated, with a combined total said to
+        cover 'only the spellings shown'."""
+        rows = [
+            {"Vendor_Name": f"V{i}", "net_total": 1.0, "row_count": 1} for i in range(5)
+        ]
+        text, structured = await self._search(
+            plugin, {"name_contains": "v", "limit": 5}, rows
+        )
+        validate(structured, schema_for(plugin, "search_by_vendor"))
+        assert structured["summary"]["truncated"] is False
+        assert len(structured["rows"]) == 5
+        assert "truncated" not in text
 
     @pytest.mark.asyncio
     async def test_top_vendors_is_ranked_and_warns_about_grain(self, plugin):

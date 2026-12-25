@@ -307,16 +307,62 @@ class TestGrouping:
         for caveat in structured["caveats"]:
             assert caveat["message"] in text
 
-    async def test_too_many_groups_in_one_year_needs_no_warning(self, plugin):
-        """One fiscal year holds one storage form: nothing to merge."""
+    async def test_too_many_groups_in_one_early_year_needs_no_warning(self, plugin):
+        """A fiscal year before 2026 holds one storage form: nothing to
+        merge."""
+        rows = [
+            {"Fund": "101000 : Areawide General", "sum_Amount": 1.0, "row_count": 1}
+            for _ in range(plugin.SERVER_PAGE_SIZE)
+        ]
+        _, structured, _ = await self._stats(
+            plugin, rows, group_by=["Fund"], limit=3, fiscal_year=2025
+        )
+        assert "fy2026_bare_codes_unmerged" not in gaps(structured)
+
+    async def test_exactly_limit_groups_is_not_truncated(self, plugin):
+        """The service is asked for limit + 1, so a grouping that happens
+        to have `limit` groups is complete, not 'truncated'."""
+        rows = [
+            {"Vendor_Name": f"V{i}", "sum_Amount": 1.0, "row_count": 1}
+            for i in range(3)
+        ]
+        text, structured, _ = await self._stats(
+            plugin, rows, group_by=["Vendor_Name"], limit=3
+        )
+        assert len(structured["rows"]) == 3
+        assert structured["summary"]["truncated"] is False
+        assert "truncated at" not in text
+
+    async def test_one_group_past_the_limit_is_truncated(self, plugin):
+        rows = [
+            {"Vendor_Name": f"V{i}", "sum_Amount": 1.0, "row_count": 1}
+            for i in range(4)
+        ]
+        text, structured, _ = await self._stats(
+            plugin, rows, group_by=["Vendor_Name"], limit=3
+        )
+        assert [r["group"]["Vendor_Name"] for r in structured["rows"]] == [
+            "V0",
+            "V1",
+            "V2",
+        ]
+        assert structured["summary"]["truncated"] is True
+        assert "truncated at limit=3" in text
+
+    async def test_too_many_groups_in_fy2026_alone_still_warns(self, plugin):
+        """FY2026 holds BOTH forms on its own: Revenue FY2026 carries rows
+        from the 2024 source file in the labelled form beside its bare
+        codes (100 fund codes in both forms at the 2026-12-24 snapshot).
+        Pinning the year used to suppress the warning."""
         rows = [
             {"Fund": "101000", "sum_Amount": 1.0, "row_count": 1}
             for _ in range(plugin.SERVER_PAGE_SIZE)
         ]
-        _, structured, _ = await self._stats(
-            plugin, rows, group_by=["Fund"], limit=3, fiscal_year=2026
+        text, structured, _ = await self._stats(
+            plugin, rows, table=4, group_by=["Fund"], limit=3, fiscal_year=2026
         )
-        assert "fy2026_bare_codes_unmerged" not in gaps(structured)
+        assert "fy2026_bare_codes_unmerged" in gaps(structured)
+        assert "GROUPS NOT MERGED" in text
 
     async def test_a_failed_later_page_falls_back_to_the_first(self, plugin):
         size = plugin.SERVER_PAGE_SIZE
@@ -376,7 +422,8 @@ class TestGrouping:
         )
         last = query.await_args.kwargs
         assert last["order_by"] == "Fund"
-        assert last["extra_params"] == {"resultRecordCount": "3"}
+        # One more than the limit, to know whether the list was cut.
+        assert last["extra_params"] == {"resultRecordCount": "4"}
 
     async def test_an_unmergeable_statistic_is_not_paged(self, plugin):
         rows = [
@@ -393,7 +440,7 @@ class TestGrouping:
         _, structured, query = await self._stats(
             plugin, rows, group_by=["Fiscal_Year"], limit=7
         )
-        assert query.await_args.kwargs["extra_params"] == {"resultRecordCount": "7"}
+        assert query.await_args.kwargs["extra_params"] == {"resultRecordCount": "8"}
         assert "fy2026_bare_codes" not in gaps(structured)
 
 

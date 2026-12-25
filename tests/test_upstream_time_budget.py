@@ -98,6 +98,49 @@ def _client(get):
     return client
 
 
+async def _tool_call(p):
+    """One tool call that does nothing itself: what loads the metadata."""
+
+    async def handler(args):
+        return "ok"
+
+    with patch.object(p, "_list_tables", handler):
+        return await p.execute_tool("list_tables", {})
+
+
+class TestStartupMakesNoUpstreamRequest:
+    """Most cold containers answer only a handshake, server/discover or
+    tools/list (1,576 cold starts in 14 days of prod logs, 127 tool calls).
+    None of those needs the table metadata, so initialize() must not fetch
+    it: the first tool call does."""
+
+    @pytest.mark.asyncio
+    async def test_initialize_fetches_nothing(self):
+        get = AsyncMock(side_effect=AssertionError("no upstream call at startup"))
+        with patch("httpx.AsyncClient", return_value=_client(get)) as client_cls:
+            p = AnchorageCheckbookPlugin(CFG)
+            assert await p.initialize()
+            assert p.get_tools()
+        assert get.call_count == 0
+        # Not even the HTTP client (a TLS context) is built.
+        assert client_cls.call_count == 0
+        assert p._live_fields == {}
+
+    @pytest.mark.asyncio
+    async def test_the_first_tool_call_loads_it_once(self):
+        resp = Mock(status_code=200)
+        resp.json = Mock(return_value={"fields": [{"name": "Amount"}]})
+        get = AsyncMock(return_value=resp)
+        with patch("httpx.AsyncClient", return_value=_client(get)):
+            p = AnchorageCheckbookPlugin(CFG)
+            assert await p.initialize()
+            assert (await _tool_call(p)).success
+            assert get.call_count == len(TABLES)
+            assert (await _tool_call(p)).success
+        assert get.call_count == len(TABLES)
+        assert p._live_fields[0] == {"Amount"}
+
+
 class TestMetadataIsFetchedOncePerWarmContainer:
     @pytest.mark.asyncio
     async def test_a_second_plugin_object_reuses_the_metadata(self):
@@ -107,11 +150,13 @@ class TestMetadataIsFetchedOncePerWarmContainer:
         with patch("httpx.AsyncClient", return_value=_client(get)):
             first = AnchorageCheckbookPlugin(CFG)
             assert await first.initialize()
+            await _tool_call(first)
             assert get.call_count == len(TABLES)
             await first.shutdown()
-            # What the Lambda adapter does on the next request.
+            # What the Lambda adapter did on the next request before 1.5.0.
             second = AnchorageCheckbookPlugin(CFG)
             assert await second.initialize()
+            await _tool_call(second)
         assert get.call_count == len(TABLES)
         assert second._live_fields[0] == {"Amount"}
 
@@ -122,19 +167,21 @@ class TestMetadataIsFetchedOncePerWarmContainer:
             patch("httpx.AsyncClient", return_value=_client(get)),
             patch.object(module.asyncio, "sleep", AsyncMock()),
         ):
-            assert await AnchorageCheckbookPlugin(CFG).initialize()
+            p = AnchorageCheckbookPlugin(CFG)
+            assert await p.initialize()
+            await _tool_call(p)
             failed_calls = get.call_count
             assert failed_calls >= len(TABLES)
             # During the outage the next request does not pay for it again.
-            assert await AnchorageCheckbookPlugin(CFG).initialize()
+            await _tool_call(p)
             assert get.call_count == failed_calls
             # Once the hold-off has elapsed, it is tried again.
             module._SHARED_STATE[CFG["service_url"]].meta_retry_at = 0.0
-            assert await AnchorageCheckbookPlugin(CFG).initialize()
+            await _tool_call(p)
             assert get.call_count > failed_calls
 
     @pytest.mark.asyncio
-    async def test_a_hung_upstream_cannot_stall_startup(self):
+    async def test_a_hung_upstream_cannot_stall_the_metadata_load(self):
         get = AsyncMock(side_effect=_hang)
         with (
             patch("httpx.AsyncClient", return_value=_client(get)),
@@ -142,7 +189,9 @@ class TestMetadataIsFetchedOncePerWarmContainer:
         ):
             started = time.monotonic()
             p = AnchorageCheckbookPlugin(CFG)
-            assert await p.initialize()  # degraded > down
+            assert await p.initialize()
+            assert (await _tool_call(p)).success  # degraded > down
+        assert get.call_count == len(TABLES)
         assert time.monotonic() - started < 2
         assert p._request_deadline is None
 
@@ -183,8 +232,10 @@ class TestAKeptPluginObjectStillRefreshes:
         with patch("httpx.AsyncClient", return_value=client):
             p = AnchorageCheckbookPlugin(CFG)
             assert await p.initialize()
+            await _tool_call(p)
         p._pubdate_cache[0] = "2026-10-16"
         loads = client.get.call_count
+        assert loads == len(TABLES)
 
         async def handler(args):
             return "ok"
@@ -208,7 +259,7 @@ class TestAKeptPluginObjectStillRefreshes:
         assert p._request_deadline is None
 
     @pytest.mark.asyncio
-    async def test_a_failed_startup_fetch_is_retried_by_a_later_tool_call(self):
+    async def test_a_failed_fetch_is_retried_by_a_later_tool_call(self):
         get = AsyncMock(side_effect=httpx.ConnectError("down"))
         with (
             patch("httpx.AsyncClient", return_value=_client(get)),
@@ -216,6 +267,7 @@ class TestAKeptPluginObjectStillRefreshes:
         ):
             p = AnchorageCheckbookPlugin(CFG)
             assert await p.initialize()
+            await _tool_call(p)
             assert p._live_fields == {}
 
             async def handler(args):

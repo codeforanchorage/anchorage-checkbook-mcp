@@ -526,11 +526,15 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # the data lives here, expires after SHARED_STATE_TTL_S, and every tool
 # call re-binds to the current state (`_sync_shared_state`).
 SHARED_STATE_TTL_S = 900.0
+# First fiscal year whose rows store Fund, G_L_Account and Business_Area as
+# bare codes.
+BARE_CODES_FROM_YEAR = 2026
 # A failed startup fetch is held off this long before it is tried again, so
 # an upstream outage costs one slow request per window, not every request.
 META_RETRY_AFTER_S = 60.0
-# Time budget for the startup metadata fetch. It runs inside the same Lambda
-# invocation as the request that follows, so it must leave room for it:
+# Time budget for the metadata fetch (named for when it used to run: it now
+# runs at the start of the first tool call, not at startup). It runs inside
+# the same Lambda invocation as that tool call, so it must leave room for it:
 # 5s here + the plugin timeout (20s) stays under the 28s Lambda timeout.
 STARTUP_META_BUDGET_S = 5.0
 
@@ -572,7 +576,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
     plugin_type = PluginType.OPEN_DATA
     # One fork, one plugin: the plugin has no release cycle apart from the
     # server, so this equals server_version in the config (pinned by a test).
-    plugin_version = "1.3.4"
+    plugin_version = "1.3.5"
 
     # Retry policy for transient ArcGIS failures (same policy as the
     # parcels plugin, copied per the one-fork-one-server doctrine).
@@ -665,7 +669,11 @@ class AnchorageCheckbookPlugin(MCPPlugin):
             )
             return False
 
-        await self._sync_shared_state(force=True)
+        # Bind to the shared state, but do NOT fetch the table metadata
+        # here. Most cold containers only ever answer a handshake,
+        # server/discover or tools/list, none of which needs it, and the
+        # fetch is six upstream requests. The first tool call loads it.
+        await self._sync_shared_state(force=True, load=False)
 
         self._initialized = True
         logger.info(
@@ -673,15 +681,15 @@ class AnchorageCheckbookPlugin(MCPPlugin):
         )
         return True
 
-    async def _sync_shared_state(self, force: bool = False) -> None:
+    async def _sync_shared_state(self, force: bool = False, load: bool = True) -> None:
         """Bind this object to the current shared state, loading the table
         metadata if that state has none.
 
-        Called from initialize() and at the start of every tool call. The
-        second is what makes the lifetime real: initialize() runs once per
-        warm container, so a state that expired (or a metadata fetch that
-        failed at startup and is due another try) would otherwise never be
-        noticed by an object that outlives it.
+        Called from initialize() (binding only, load=False) and at the
+        start of every tool call. The second is what makes the lifetime
+        real: initialize() runs once per warm container, so a state that
+        expired (or a metadata fetch that failed and is due another try)
+        would otherwise never be noticed by an object that outlives it.
         """
         if self.plugin_config is None or (self._state is None and not force):
             # Never initialized (a unit test driving a handler directly):
@@ -702,7 +710,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
         # its own short budget, and a failure is held off before the next
         # try, so a hung upstream cannot make every request as slow as
         # the upstream is.
-        if not state.meta_loaded and time.monotonic() >= state.meta_retry_at:
+        if load and not state.meta_loaded and time.monotonic() >= state.meta_retry_at:
             self._request_deadline = time.monotonic() + STARTUP_META_BUDGET_S
             try:
                 metas = await asyncio.gather(
@@ -2654,7 +2662,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                         fetch_stats,
                         group_by=group_by,
                         order_by=order_by,
-                        extra_params={"resultRecordCount": str(limit)},
+                        extra_params={"resultRecordCount": str(limit + 1)},
                     )
             else:
                 # Nothing to merge, so nothing to page for.
@@ -2667,13 +2675,22 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                     extra_params={"resultRecordCount": str(self.SERVER_PAGE_SIZE)},
                 )
                 complete = len(raw_rows) < self.SERVER_PAGE_SIZE
-            # Both storage forms can only be present when the query spans
-            # more than one fiscal year.
+            # Both storage forms are present when the query spans more
+            # than one fiscal year, and also inside FY2026 alone: Revenue
+            # FY2026 holds rows from the 2024 source file in the labelled
+            # form beside its own bare codes (100 fund codes in both
+            # forms at the 2026-12-24 snapshot).
             unmerged_too_many = (
                 not complete
                 and stat_type in self.MERGEABLE_STATS
-                and (years is None or len(years) > 1)
+                and (
+                    years is None
+                    or len(years) > 1
+                    or any(int(y) >= BARE_CODES_FROM_YEAR for y in years)
+                )
             )
+            if not complete:
+                more_groups = len(raw_rows) > limit
             rows, bare_seen = self._merge_coded_groups(
                 raw_rows if complete else raw_rows[:limit],
                 groups,
@@ -2704,10 +2721,15 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                 out_statistics,
                 group_by=",".join(groups) if groups else None,
                 order_by=order_by,
-                extra_params={"resultRecordCount": str(limit)} if groups else None,
+                # One more than the limit, so a grouping of exactly `limit`
+                # groups is not reported as truncated.
+                extra_params=(
+                    {"resultRecordCount": str(limit + 1)} if groups else None
+                ),
             )
-        if more_groups is None:
-            more_groups = bool(groups and len(rows) >= limit)
+            more_groups = bool(groups) and len(rows) > limit
+            if groups:
+                rows = rows[:limit]
 
         stat_label = stat_type
         if percentile is not None:
@@ -2735,14 +2757,14 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                     f"{cap:,} groups, too many to fetch and combine, so "
                     f"the two storage forms of a fund, account or "
                     f"department code were NOT merged. A group below can "
-                    f"appear TWICE (once for its FY2026 rows, once for "
-                    f"earlier years), and a group shown once can be "
-                    f"MISSING its FY2026 amount or its earlier-years "
-                    f"amount when that half ranked below the cut. Do not "
-                    f"report these figures as multi-year totals. Pin "
-                    f"fiscal_year to a single year, or add a filter "
-                    f"(fund, business_area, gl_account, vendor) so the "
-                    f"grouping is small enough to merge.",
+                    f"appear TWICE (once as a bare code, once as "
+                    f"'code : label'), and a group shown once can be "
+                    f"MISSING the amount stored under its other form when "
+                    f"that half ranked below the cut. Do not report these "
+                    f"figures as totals for a fund, account or department. "
+                    f"Pin fiscal_year to a single year before FY2026, or "
+                    f"add a filter (fund, business_area, gl_account, "
+                    f"vendor) so the grouping is small enough to merge.",
                     gap="fy2026_bare_codes_unmerged",
                 )
             )
@@ -2869,7 +2891,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                 )
                 if more_groups:
                     group_note += (
-                        f" The group list may be truncated at "
+                        f" The group list is truncated at "
                         f"limit={limit}; raise limit for more.)"
                     )
                 else:
@@ -2932,11 +2954,16 @@ class AnchorageCheckbookPlugin(MCPPlugin):
         where: str,
         measure: str,
         limit: int,
-    ) -> List[Dict[str, Any]]:
+    ) -> Tuple[List[Dict[str, Any]], bool]:
         """Distinct entity spellings with per-spelling net total + row
-        count, ordered by net total descending."""
+        count, ordered by net total descending.
+
+        Returns (rows, more): at most `limit` rows, and whether the
+        service held more. One extra row is requested to know that, so a
+        list of exactly `limit` spellings is not called truncated.
+        """
         entity = self._require_entity_field(info)
-        return await self._query_statistics(
+        rows = await self._query_statistics(
             info.id,
             where,
             [
@@ -2953,8 +2980,9 @@ class AnchorageCheckbookPlugin(MCPPlugin):
             ],
             group_by=entity,
             order_by="net_total DESC",
-            extra_params={"resultRecordCount": str(limit)},
+            extra_params={"resultRecordCount": str(limit + 1)},
         )
+        return rows[:limit], len(rows) > limit
 
     async def _search_by_vendor(
         self, args: Dict[str, Any]
@@ -2981,7 +3009,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
             year_clause,
         )
 
-        rows = await self._entity_group_stats(info, where, measure, limit)
+        rows, more = await self._entity_group_stats(info, where, measure, limit)
 
         caveats: List[Dict[str, Any]] = [dedup_caveat]
         caveats.append(
@@ -3023,7 +3051,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                 f"{self._fmt_money(combined_net)} across "
                 f"{combined_rows:,} rows"
             )
-            if len(rows) >= limit:
+            if more:
                 summary += (
                     f" (spelling list truncated at limit={limit}; the "
                     f"combined figures cover only the spellings shown)"
@@ -3068,6 +3096,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
             combined_net=combined_net,
             combined_rows=combined_rows,
             ranked=False,
+            truncated=more,
         )
         return "\n".join(lines), structured
 
@@ -3087,6 +3116,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
         combined_net: Optional[float] = None,
         combined_rows: Optional[int] = None,
         ranked: bool = False,
+        truncated: bool = False,
     ) -> Dict[str, Any]:
         """Structured half shared by search_by_vendor and top_vendors.
 
@@ -3113,7 +3143,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                 "spellings": len(rows),
                 "combined_net_sum": combined_net,
                 "combined_row_count": combined_rows,
-                "truncated": bool(rows) and len(rows) >= limit,
+                "truncated": truncated,
             },
             "rows": [
                 {
@@ -3146,7 +3176,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
             *clauses,
         )
 
-        rows = await self._entity_group_stats(info, where, measure, n)
+        rows, more = await self._entity_group_stats(info, where, measure, n)
 
         caveats: List[Dict[str, Any]] = [dedup_caveat]
         caveats.append(
@@ -3233,6 +3263,7 @@ class AnchorageCheckbookPlugin(MCPPlugin):
                 sum(r.get("row_count") or 0 for r in rows) if rows else None
             ),
             ranked=True,
+            truncated=more,
         )
         return "\n".join(lines), structured
 

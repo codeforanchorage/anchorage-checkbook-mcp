@@ -927,7 +927,7 @@ class TestQueryCheckbook:
 
 
 class TestLifecycle:
-    async def test_initialize_captures_live_fields(self):
+    async def test_first_tool_call_captures_live_fields(self):
         p = AnchorageCheckbookPlugin({})
         meta = {
             "fields": [
@@ -946,7 +946,11 @@ class TestLifecycle:
             client.aclose = AsyncMock()
             client_cls.return_value = client
             assert await p.initialize()
-        assert p.is_initialized
+            assert p.is_initialized
+            # initialize() itself fetches nothing; the first tool call does.
+            assert client.get.call_count == 0
+            with um.patch.object(p, "_list_tables", AsyncMock(return_value="ok")):
+                assert (await p.execute_tool("list_tables", {})).success
         assert p._live_fields[0] == set(TABLES[0].all_fields)
 
     async def test_initialize_survives_unreachable_service(self):
