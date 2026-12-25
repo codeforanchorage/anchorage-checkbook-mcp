@@ -58,7 +58,7 @@ read this before changing anything in `plugins/anchorage_checkbook/`,
   `/mcp` route.
 - **AWS managed rule sets** (`KnownBadInputsRuleSet`, `CommonRuleSet`)
   in block mode, carried by the fleet ACL.
-- **Lambda reserved concurrency** capped at 30 (prod) / 5 (staging) to
+- **Lambda reserved concurrency** capped at 60 (prod) / 5 (staging) to
   bound cost and blast radius if the WAF is bypassed (`main.tf`,
   `<env>.tfvars`). On an unauthenticated endpoint this cap, not the
   WAF, is the real denial-of-wallet control. Verify it with

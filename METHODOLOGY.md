@@ -43,13 +43,19 @@ incremental load, with every finding above unchanged (table 0: 28,044 +
 still through fiscal period 11, apart from two net-zero rows in
 period 12 on table 0).
 
+Re-verified again 2026-12-24 against the **2026-12-24 snapshot**: an
+incremental load, with every finding above unchanged (table 0: 28,044 +
+6,243 `'Yes'` rows; table 1: 62,020; table 3: 3,642; table 4: 20,110 +
+13,931). FY2026 now runs through fiscal period 12 on the expenditure
+and revenue tables, with no year-end adjustment periods (13-16) yet.
+
 - **Payroll FY2023 is loaded twice** on tables 1 and 2: two source
   files (`…Payroll YTD.2023.xlsx`, `…Payroll.2023.xlsx`), 9,496 rows
   and $423,380,749 each, both `Duplicate='No'`. FY2023 payroll reads
   ~$847M. (In October these copies looked "gone" because the `'Yes'`
   count had dropped to zero; the rows were still there, unflagged.)
 - **Revenue FY2026 contains the 2024 source file**: 5,739 rows,
-  ~$1.03B of the ~$2.24B FY2026 net, from
+  ~$1.03B of the ~$2.33B FY2026 net, from
   `OD0605 Unaudited Revenue YTD.2024.xlsx` and stored in the pre-2026
   format — very likely the missing FY2024 revenue under the wrong
   year label.
